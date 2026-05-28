@@ -191,6 +191,21 @@ class PerturbValidator:
         self.reason_counts_total: Counter[str] = Counter()
         self.miner_emission_share = 1
 
+        # Per-round synapse diagnostics dump (env-gated; off unless dir is set).
+        # Writes one JSON per round with the challenge synapse + the top-N
+        # miners' responses/scores, so you can inspect which UID scores
+        # high/low on a specific eval case. Auto-stops after _dump_hours.
+        self._synapse_dump_dir = os.getenv("VALIDATOR_SYNAPSE_DUMP_DIR", "").strip()
+        self._synapse_dump_topn = int(os.getenv("VALIDATOR_SYNAPSE_DUMP_TOPN", "10") or "10")
+        self._synapse_dump_hours = float(os.getenv("VALIDATOR_SYNAPSE_DUMP_HOURS", "72") or "72")
+        self._synapse_dump_started_at: float | None = None
+        if self._synapse_dump_dir:
+            os.makedirs(self._synapse_dump_dir, exist_ok=True)
+            logger.info(
+                f"Per-round synapse dump enabled dir={self._synapse_dump_dir} "
+                f"topn={self._synapse_dump_topn} hours={self._synapse_dump_hours}"
+            )
+
         self.processed_counts = np.zeros(int(self.metagraph.n), dtype=np.int32)
         self.score_histories: list[list[float]] = [[] for _ in range(int(self.metagraph.n))]
         self.uid_hotkeys: list[str] = list(self.metagraph.hotkeys[: int(self.metagraph.n)])
@@ -961,6 +976,84 @@ class PerturbValidator:
         else:
             logger.error(f"set_weights failed: {msg}")
 
+    def _dump_round_synapses(
+        self,
+        block: int,
+        challenge: ChallengeSpec,
+        miner_uids: Sequence[int],
+        responses: Sequence[AttackChallenge],
+        results_by_uid: Sequence[tuple[int, EvaluationResult]],
+    ) -> None:
+        """Persist this round's challenge + the top-N miners' synapse responses
+        and scores for offline diagnosis. Env-gated via VALIDATOR_SYNAPSE_DUMP_DIR;
+        auto-stops VALIDATOR_SYNAPSE_DUMP_HOURS after the first dump (0 = unlimited).
+        Never lets a dump failure affect the validator loop."""
+        if not self._synapse_dump_dir:
+            return
+        now = time.time()
+        if self._synapse_dump_started_at is None:
+            self._synapse_dump_started_at = now
+        elif self._synapse_dump_hours > 0 and (
+            now - self._synapse_dump_started_at > self._synapse_dump_hours * 3600.0
+        ):
+            return
+        try:
+            response_by_uid = {uid: resp for uid, resp in zip(miner_uids, responses)}
+            # Rank the queried miners by this round's score, high to low.
+            ranked = sorted(results_by_uid, key=lambda item: float(item[1].score), reverse=True)
+            miners: list[dict[str, Any]] = []
+            for rank, (uid, result) in enumerate(ranked[: self._synapse_dump_topn], start=1):
+                resp = response_by_uid.get(uid)
+                dendrite = getattr(resp, "dendrite", None) if resp is not None else None
+                hotkey = self.metagraph.hotkeys[uid] if uid < len(self.metagraph.hotkeys) else ""
+                miners.append(
+                    {
+                        "rank": rank,
+                        "uid": int(uid),
+                        "hotkey": str(hotkey),
+                        "score": float(result.score),
+                        "reason": result.reason,
+                        "model_prediction": result.model_prediction,
+                        "response_time_ms": int(result.response_time_ms),
+                        "norm": float(result.norm),
+                        "rmse": float(result.rmse),
+                        "epsilon": float(result.epsilon),
+                        "ssim": float(result.ssim),
+                        "psnr_db": float(result.psnr_db),
+                        "status_code": int(getattr(dendrite, "status_code", 0) or 0) if dendrite else 0,
+                        "process_time": getattr(dendrite, "process_time", None) if dendrite else None,
+                        "perturbed_image_b64": getattr(resp, "perturbed_image_b64", None) if resp is not None else None,
+                    }
+                )
+            record = {
+                "schema": "perturb-synapse-dump-v1",
+                "run_id": self.run_id,
+                "step": int(self.step),
+                "block": int(block),
+                "timestamp": now,
+                "queried_count": len(miner_uids),
+                "challenge": {
+                    "task_id": challenge.task_id,
+                    "model_name": challenge.model_name,
+                    "prompt": challenge.prompt,
+                    "true_label": challenge.true_label,
+                    "epsilon": float(challenge.epsilon),
+                    "norm_type": challenge.norm_type,
+                    "min_delta": float(self.config.perturb.min_linf_delta),
+                    "timeout_seconds": int(challenge.timeout_seconds),
+                    "fallback_used": bool(challenge.fallback_used),
+                    "verified_by_llm": bool(challenge.verified_by_llm),
+                    "clean_image_b64": challenge.clean_image_b64,
+                },
+                "miners": miners,
+            }
+            path = os.path.join(self._synapse_dump_dir, f"round_{int(self.step):06d}_blk{int(block)}.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(record, fh)
+            logger.debug(f"synapse_dump wrote {path} miners={len(miners)}")
+        except Exception as exc:
+            logger.warning(f"synapse_dump failed: {exc}")
+
     def run(self) -> None:
         self._log_step_start("validator_boot")
         self.sync()
@@ -1060,6 +1153,8 @@ class PerturbValidator:
                     )
 
                 all_zero_scores = bool(rewards) and all(score <= 0.0 for score in rewards)
+
+                self._dump_round_synapses(block, challenge, miner_uids, responses, results_by_uid)
 
                 self._log_step_start("loop_update_histories")
                 if all_zero_scores:

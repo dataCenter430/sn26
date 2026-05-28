@@ -10,3 +10,14 @@ scripts/verifier.env
 scripts/label_matcher.env
 scripts/llm_endpoint.env
 
+
+# Added 2026-05-28 for clean push
+corpus/
+corpus_large/
+corpus_xl/
+coverage/
+coverage_smoke/
+perturb_subnet.egg-info/
+dashboard/.wandb_cache/
+*.log
+nohup.out
